@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="es" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="google" content="notranslate">
+<title>W610 Control</title>
+<style>
+:root{color-scheme:dark;--bg:#11161a;--card:#1a2126;--line:#2c363d;--text:#eaf0f1;--dim:#9aa8ae;--lens:#8cccd1;--rec:#ff6b5e;--warn:#f2b45c}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--text);font:17px/1.45 -apple-system,system-ui,sans-serif;padding:max(24px,env(safe-area-inset-top)) 18px calc(32px + env(safe-area-inset-bottom));max-width:560px;margin:auto}
+h1{font-size:28px;letter-spacing:-.02em}
+#state{color:var(--dim);margin:4px 0 20px}
+#state.on{color:var(--lens)}
+button{font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:14px;min-height:56px;padding:12px 16px;width:100%}
+button:disabled{opacity:.4}
+button:focus-visible{outline:3px solid var(--lens);outline-offset:2px}
+#connect{background:var(--lens);color:#0d1518;border-color:var(--lens)}
+#start{color:var(--rec);border-color:var(--rec)}
+.camera{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.camera #photo{grid-column:1/-1}
+#message{min-height:52px;padding:14px 0;color:var(--dim)}
+#message.bad{color:var(--warn)}
+#message.good{color:var(--lens)}
+h2{font-size:17px;margin:24px 0 6px}
+dl div{display:flex;justify-content:space-between;gap:16px;padding:11px 0;border-bottom:1px solid var(--line)}
+dt{color:var(--dim);flex:none}
+dd{text-align:right;overflow-wrap:anywhere;min-width:0}
+details{margin-top:24px}
+summary{color:var(--dim);padding:12px 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,Menlo,monospace;color:var(--dim);margin-bottom:12px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>W610 Control</h1>
+<p id="state">Sin conectar</p>
+<button id="connect">Conectar gafas</button>
+<main id="panel" hidden>
+  <div class="camera">
+    <button id="photo">Hacer foto</button>
+    <button id="start">Grabar vídeo</button>
+    <button id="stop">Parar vídeo</button>
+  </div>
+</main>
+<p id="message" role="status">Cierra Prism Pro, enciende las gafas y pulsa Conectar.</p>
+<section id="data" hidden>
+  <h2>Datos de las gafas</h2>
+  <dl id="facts"></dl>
+  <button id="refresh" style="margin-top:14px">Actualizar datos</button>
+</section>
+<details><summary>Registro técnico</summary><pre id="log"></pre><button id="copy">Copiar registro</button></details>
+<script>
+'use strict';
+const SERVICE='de5bf728-d711-4e47-af26-65e3012a5dc7';
+const NOTIFY='de5bf729-d711-4e47-af26-65e3012a5dc7';
+const WRITE='de5bf72a-d711-4e47-af26-65e3012a5dc7';
+const $=id=>document.getElementById(id);
+const word=(p,i)=>p[i]|p[i+1]<<8;
+const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join(' ').toUpperCase();
+// Solo estas órdenes, todas documentadas por el fabricante, pueden salir de esta página.
+const CMD={
+  info:{op:0x43,data:[0,0]},
+  battery:{op:0x42,data:[0,0]},
+  video:{op:0x41,data:[1,2]},
+  media:{op:0x41,data:[2,4]},
+  photo:{op:0x41,data:[2,1,1]},
+  start:{op:0x41,data:[2,1,2]},
+  stop:{op:0x41,data:[2,1,3]}
+};
+const WORK={1:'haciendo una foto',2:'grabando vídeo',4:'pasando archivos',5:'actualizándose',6:'haciendo una foto',7:'usando el asistente',8:'grabando audio'};
+let device=null,writer=null,buffer=[],waiting=null,busy=false,facts={};
+
+function crc16(b){let c=0xFFFF;for(const x of b){c^=x;for(let i=0;i<8;i++)c=c&1?c>>1^0xA001:c>>1}return c}
+function frame(op,d){const c=crc16(d);return new Uint8Array([0xBC,op,d.length&255,d.length>>8,c&255,c>>8,...d])}
+function log(t){$('log').textContent+=new Date().toLocaleTimeString('es-ES')+'  '+t+'\n'}
+function say(t,kind=''){$('message').textContent=t;$('message').className=kind}
+function state(t,on){$('state').textContent=t;$('state').className=on?'on':''}
+
+function receive(event){
+  const v=event.target.value;
+  buffer.push(...new Uint8Array(v.buffer,v.byteOffset,v.byteLength));
+  for(;;){
+    const at=buffer.indexOf(0xBC);
+    if(at<0){buffer=[];return}
+    buffer.splice(0,at);
+    if(buffer.length<6)return;
+    const n=word(buffer,2);
+    if(n>4096){buffer.shift();continue}
+    if(buffer.length<6+n)return;
+    const p=buffer.slice(6,6+n);
+    if(crc16(p)!==word(buffer,4)){buffer.shift();continue}
+    const op=buffer[1];
+    buffer.splice(0,6+n);
+    log('RX '+hex([op])+' · '+hex(p));
+    if(waiting&&matches(waiting.cmd,op,p)){const w=waiting;waiting=null;clearTimeout(w.timer);w.resolve(p)}
+  }
+}
+function matches(cmd,op,p){
+  if(op!==cmd.op)return false;
+  if(op!==0x41)return true;
+  if(p.length===1&&p[0]===3)return true;
+  if(p[1]!==cmd.data[1])return false;
+  return cmd.data[1]!==1||p[2]===cmd.data[2]||p[2]===0x8A;
+}
+async function send(cmd){
+  if(!writer)throw new Error('desconectado');
+  const bytes=frame(cmd.op,cmd.data);
+  const answer=new Promise((resolve,reject)=>{
+    waiting={cmd,resolve,reject,timer:setTimeout(()=>{waiting=null;reject(new Error('sin respuesta'))},6000)};
+  });
+  answer.catch(()=>{});
+  log('TX '+hex(bytes));
+  try{
+    if(writer.writeValueWithResponse)await writer.writeValueWithResponse(bytes);
+    else await writer.writeValue(bytes);
+  }catch(e){if(waiting){clearTimeout(waiting.timer);waiting=null}throw e}
+  return answer;
+}
+async function exclusive(work){
+  if(busy)return;
+  busy=true;buttons();
+  try{await work()}catch(e){log('ERROR '+e.message);say('Algo ha fallado: '+e.message+'. Inténtalo otra vez.','bad')}
+  busy=false;buttons();
+}
+function buttons(){for(const id of['photo','start','stop','refresh','connect'])$(id).disabled=busy}
+function draw(){
+  $('facts').replaceChildren(...Object.entries(facts).map(([k,v])=>{
+    const row=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');
+    dt.textContent=k;dd.textContent=v;row.append(dt,dd);return row;
+  }));
+}
+async function read(cmd,label,show){
+  try{
+    const p=await send(cmd);
+    if(p.length===1&&p[0]===3&&cmd.op===0x41)facts[label]='las gafas no lo permiten';
+    else if(!show(p))facts[label]='respuesta no reconocida';
+  }catch(e){facts[label]='sin respuesta';log(label+': '+e.message)}
+  draw();
+}
+async function readAll(){
+  facts={};
+  await read(CMD.battery,'Batería',p=>{
+    if(!(p[0]<=100))return false;
+    facts['Batería']=p[0]+' %'+(p[1]===1?', cargando':'');return true});
+  await read(CMD.info,'Versiones',p=>{
+    if(p.length<9)return false;
+    let at=9;const t=[];
+    for(let i=0;i<4;i++){const n=word(p,1+2*i);if(at+n>p.length)return false;t.push(new TextDecoder().decode(new Uint8Array(p.slice(at,at+n))).replace(/\0/g,'').trim());at+=n}
+    facts['Firmware']=t[0];facts['Hardware']=t[1];facts['Firmware Wi-Fi']=t[2];facts['Hardware Wi-Fi']=t[3];return true});
+  await read(CMD.video,'Ajuste de vídeo',p=>{
+    if(p.length<5)return false;
+    facts['Duración máxima']=word(p,3)+' s por vídeo';facts['Ajuste de ángulo']=String(p[2]);return true});
+  await read(CMD.media,'Sin descargar',p=>{
+    if(p.length<8)return false;
+    facts['Sin descargar']=word(p,2)+' fotos, '+word(p,4)+' vídeos, '+word(p,6)+' audios';return true});
+}
+async function camera(cmd,done){
+  say('Enviando…');
+  let p;
+  try{p=await send(cmd)}catch(e){
+    log('ERROR '+e.message);
+    say('Las gafas no han confirmado la orden. Mira si han reaccionado antes de repetir.','bad');return}
+  if(p.length===1&&p[0]===3)say('Las gafas han rechazado la orden: piden activación.','bad');
+  else if(p[2]===0x8A)say('Las gafas tienen poca batería para hacerlo.','bad');
+  else if(p[3]===1)say(done,'good');
+  else if(p[3]===0)say('Ahora no pueden: están '+(WORK[p[4]]||'ocupadas')+'.','bad');
+  else say('Las gafas han respondido, pero no está claro si lo han hecho. Compruébalo.','bad');
+}
+function lost(){
+  if(waiting){clearTimeout(waiting.timer);waiting.reject(new Error('desconectado'));waiting=null}
+  writer=null;buffer=[];
+  $('panel').hidden=$('data').hidden=true;$('connect').hidden=false;
+  state('Sin conectar',false);say('Las gafas se han desconectado. Pulsa Conectar para volver.','bad');log('Desconectado');
+}
+async function connect(){
+  if(!navigator.bluetooth){say('Este navegador no permite usar Bluetooth. Abre esta página dentro de la app Bluefy.','bad');return}
+  try{
+    if(!device){
+      device=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'W610'}],optionalServices:[SERVICE]});
+      device.addEventListener('gattserverdisconnected',lost);
+    }
+    state('Conectando…',false);say('Conectando con '+device.name+'…');
+    const server=await device.gatt.connect();
+    const service=await server.getPrimaryService(SERVICE);
+    const notify=await service.getCharacteristic(NOTIFY);
+    writer=await service.getCharacteristic(WRITE);
+    notify.removeEventListener('characteristicvaluechanged',receive);
+    notify.addEventListener('characteristicvaluechanged',receive);
+    await notify.startNotifications();
+  }catch(e){
+    device=null;log('ERROR '+e.name+': '+e.message);state('Sin conectar',false);
+    say(e.name==='NotFoundError'?'No has elegido ninguna gafa. Enciéndelas y vuelve a intentarlo.':'No se ha podido conectar. Cierra Prism Pro y nRF Connect, enciende las gafas y repite.','bad');return}
+  log('Conectado');state('Conectado a '+device.name,true);
+  $('connect').hidden=true;$('panel').hidden=$('data').hidden=false;
+  say('Leyendo datos…');await readAll();
+  if(writer)say('Listo. Ya puedes usar la cámara.','good');
+}
+$('connect').onclick=()=>exclusive(connect);
+$('refresh').onclick=()=>exclusive(async()=>{say('Leyendo datos…');await readAll();if(writer)say('Datos actualizados.','good')});
+$('photo').onclick=()=>exclusive(()=>camera(CMD.photo,'Foto hecha.'));
+$('start').onclick=()=>exclusive(()=>camera(CMD.start,'Grabando. Pulsa Parar vídeo para terminar.'));
+$('stop').onclick=()=>exclusive(()=>camera(CMD.stop,'Vídeo parado y guardado en las gafas.'));
+$('copy').onclick=async()=>{
+  try{await navigator.clipboard.writeText($('log').textContent);$('copy').textContent='Copiado'}
+  catch(e){$('copy').textContent='No se pudo copiar: haz una captura'}
+};
+</script>
+</body>
+</html>
