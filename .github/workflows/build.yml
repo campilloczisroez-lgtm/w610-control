@@ -1,0 +1,26 @@
+name: W610 Control
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  comprobar:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preparar proyecto
+        run: |
+          unzip -oq W610Control.zip
+          brew install xcodegen
+          cd W610Control
+          xcodegen generate
+      - name: Compilar y probar
+        run: |
+          cd W610Control
+          id=$(xcrun simctl list devices available | grep 'iPhone' | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -1)
+          xcodebuild test -project W610Control.xcodeproj -scheme W610Control -destination "id=$id" CODE_SIGNING_ALLOWED=NO
